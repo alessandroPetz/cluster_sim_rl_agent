@@ -276,7 +276,7 @@ class SimInterface:
             #print("no .trace tu remove")
 
     def change_etc_file(self,power_value):
-        file_path = Path("/home/apetrella/Workspace/Barcelona/EAR/etc/ear/ear.conf")
+        file_path = Path("../EAR/etc/ear/ear.conf")
 
         lines = file_path.read_text().splitlines()
 
