@@ -1,5 +1,5 @@
 #
-# Experiment 2: leave-one-case-out generalization.
+# Experiment 3: leave-one-case-out generalization.
 # We train the model on 5 of the 6 workload/powercap cases and test on the remaining one.
 #
 
@@ -23,15 +23,15 @@ MAX_STRESS = 100
 # The other five cases are selected automatically by SimInterface.
 TEST_CASE = 1
 
-# RL config - same compact 6-dimensional strategy used in experiment 1.
-# Use new filenames: old experiment-2 checkpoints have a 1025-dimensional action space
-# and are NOT compatible with this agent.
+# RL config - Version B5: same five-parameter action as experiment 1.
+# Use separate paths: PPO checkpoints saved with six or 1025 actions
+# are incompatible with this five-dimensional action space.
 MODEL_DIR = "models"
-MODEL_PATH = os.path.join(MODEL_DIR, f"ppo_powercap_exp2_case{TEST_CASE}_vB6")
-VEC_PATH = os.path.join(MODEL_DIR, f"vecnormalize_exp2_case{TEST_CASE}_vB6.pkl")
+MODEL_PATH = os.path.join(MODEL_DIR, f"ppo_powercap_exp3_case{TEST_CASE}_vB5")
+VEC_PATH = os.path.join(MODEL_DIR, f"vecnormalize_exp3_case{TEST_CASE}_vB5.pkl")
 TENSORBOARD_LOG = "./logs/"
 
-ACTION_DIM = 6
+ACTION_DIM = 5
 BETA_MIN = 0.25
 BETA_MAX = 6.0
 
@@ -40,7 +40,7 @@ class PowercapEnv(gym.Env):
     """
     Custom Gym environment for cluster power allocation.
     Observation: powercap_status_t packed into a 1D vector.
-    Action: the same compact 6-parameter allocation strategy used in experiment 1.
+    Action: the same compact 5-parameter allocation strategy used in experiment 1.
     """
     metadata = {'render.modes': ['human']}
 
@@ -70,13 +70,13 @@ class PowercapEnv(gym.Env):
             dtype=np.float32
         )
 
-        # Same Version-B action used by experiment 1:
-        # action[0] = rho: fraction of feasible EXTRA-power budget to use
-        # action[1] = weight for normalized requested power
-        # action[2] = weight for normalized stress
-        # action[3] = weight for already allocated extra power
-        # action[4] = weight for a new greedy node
-        # action[5] = concentration/aggressiveness of the priority distribution
+        # Same Version-B5 action as experiment 1:
+        # action[0] = requested-power weight
+        # action[1] = stress weight
+        # action[2] = previous-extra-power weight
+        # action[3] = new-greedy-node weight
+        # action[4] = concentration parameter (beta)
+        # The entire feasible extra-power budget is always allocated.
         self.action_space = spaces.Box(
             low=-1.0,
             high=1.0,
@@ -178,51 +178,53 @@ class PowercapEnv(gym.Env):
         return target
 
     def _build_feasible_action(self, action):
-        """Convert the compact Version-B PPO action into feasible EAR deltas.
+        """Convert the compact Version-B5 PPO action into feasible EAR deltas.
 
-        The six PPO outputs are:
-            0: rho, fraction of feasible extra-power budget to use
-            1: requested-power weight
-            2: stress weight
-            3: previous-extra-power weight
-            4: new-greedy-node weight
-            5: concentration parameter for the node priority distribution
+        The five PPO outputs are:
+            0: requested-power weight
+            1: stress weight
+            2: previous-extra-power weight
+            3: new-greedy-node weight
+            4: concentration parameter
 
-        All PPO outputs live in [-1, 1]. Only rho is remapped to [0, 1].
-        The four feature weights remain signed. The last value is remapped to
-        beta in [BETA_MIN, BETA_MAX], where larger beta produces a more
-        concentrated allocation.
+        The feasible extra-power budget is always fully allocated.
+        PPO only learns how to distribute it.
         """
+
         s = self.current_status
         n = int(s.num_greedy)
-        # Experiment 2 changes case at every reset (80% or 90% cap).
-        # Use the values selected by SimInterface for the CURRENT episode.
+        # The power cap (80% or 90%) changes with each simulated case.
+        # Keep the values of the currently selected episode.
         budget = int(self.simulator.current_power_budget_w)
         default_power_node = int(self.simulator.current_default_power_node)
         node_headroom = int(MAX_POWER_NODE - default_power_node)
 
         action = np.asarray(action, dtype=np.float64).reshape(-1)
+
         if action.shape != (ACTION_DIM,):
             raise ValueError(
-                f"Version-B action must have shape ({ACTION_DIM},), "
+                f"Version-B5 action must have shape ({ACTION_DIM},), "
                 f"got {action.shape}"
             )
+
         if not np.all(np.isfinite(action)):
-            raise ValueError(f"NaN/Inf in Version-B action: {action}")
+            raise ValueError(
+                f"NaN/Inf in Version-B5 action: {action}"
+            )
 
         action = np.clip(action, -1.0, 1.0)
 
-        # Global decision: how much of the feasible EXTRA budget should be used?
-        rho = 0.5 * (action[0] + 1.0)
+        # Always allocate the full feasible extra-power budget.
+        rho = 1.0
 
-        # State-dependent scoring parameters selected by PPO.
-        w_requested = action[1]
-        w_stress = action[2]
-        w_previous_extra = action[3]
-        w_new_greedy = action[4]
+        # State-dependent priorities learned by PPO.
+        w_requested = action[0]
+        w_stress = action[1]
+        w_previous_extra = action[2]
+        w_new_greedy = action[3]
 
-        # Larger beta => stronger preference for the highest-scoring nodes.
-        beta01 = 0.5 * (action[5] + 1.0)
+        # Priority concentration.
+        beta01 = 0.5 * (action[4] + 1.0)
         beta = BETA_MIN + beta01 * (BETA_MAX - BETA_MIN)
 
         previous_extra = np.array(
@@ -295,7 +297,9 @@ class PowercapEnv(gym.Env):
             int(free_for_extra),
             int(max_extra.sum())
         )
-        power_to_allocate = int(np.rint(rho * available_extra))
+
+        # Always use all feasible extra power.
+        power_to_allocate = available_extra 
 
         target = self._allocate_capped_weighted(
             priorities,
@@ -410,7 +414,7 @@ if __name__ == '__main__':
 
     os.makedirs(MODEL_DIR, exist_ok=True)
 
-    # Keep the original experiment-2 train/test cycle.
+    # Keep the original experiment-3 train/test cycle.
     TRAIN_STEPS = 16_000
     TEST_STEPS = 4_000
 
@@ -517,7 +521,7 @@ if __name__ == '__main__':
             sim_test.set_mode("test")
             obs = test_env.reset()
             for step in range(TEST_STEPS):
-                # Kept as in the original experiment 2 to minimize protocol changes.
+                # Keep the experiment-3 test protocol unchanged.
                 action, _ = model.predict(obs, deterministic=False)
                 obs, reward, done, _ = test_env.step(action)
 
