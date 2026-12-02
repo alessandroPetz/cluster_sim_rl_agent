@@ -348,7 +348,7 @@ class SimInterface:
 
         print("[SImInterface] >>> All the processes are running.")
 
-    def connect_at_simulation_socket(self, host='localhost', port=12345, timeout=4, delay=0.5):
+    def connect_at_simulation_socket(self, host='localhost', port=12345, timeout=2, delay=0.5):
         """
         Try to connect to the simulation socket repeatedly until the timeout expires.
         """
@@ -787,7 +787,7 @@ class SimInterface:
                 self.connect_at_simulation_socket()         # connectin to the socket with the simulation
                 self.row_summary_file_status = 0            # reset the number of the row to read in a sunmmary file 
                  
-                # self.last_reward_energy_timestamp = None
+                self.last_reward_energy_timestamp = None
                 self.status = self.read_status_and_reward_from_simulation() # read the first status of the Cluster in the simulation
                 return self.status
             except Exception as e:

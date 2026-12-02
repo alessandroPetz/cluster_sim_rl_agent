@@ -30,14 +30,14 @@ MAX_STRESS = 100 # ?
 # RL config - Version B: compact 6-dimensional action space
 # IMPORTANT: use separate paths because old 1025-action PPO checkpoints are incompatible.
 
-MODEL_DIR = f"models"
-MODEL_PATH = os.path.join(MODEL_DIR, "ppo_powercap_vB6")
-VEC_PATH = os.path.join(MODEL_DIR, "vecnormalize_vB6.pkl")
-TENSORBOARD_LOG = f"./logs/"
+MODEL_DIR = "models"
+MODEL_PATH = os.path.join(MODEL_DIR, "ppo_powercap_vB5")
+VEC_PATH = os.path.join(MODEL_DIR, "vecnormalize_vB5.pkl")
+TENSORBOARD_LOG = "./logs/"
 TOTAL_TIMESTEPS = 1_000_000
 SAVE_FREQ = 10_000  # Save model every 10.000 timesteps
 
-ACTION_DIM = 6
+ACTION_DIM = 5
 BETA_MIN = 0.25
 BETA_MAX = 6.0
 
@@ -80,14 +80,15 @@ class PowercapEnv(gym.Env):
         ]).astype(np.float32)
         self.observation_space = spaces.Box(low=obs_low, high=obs_high, dtype=np.float32)
 
-        # Version B action space: 6 normalized strategy parameters in [-1, 1].
+        # Version B5 action space:
         #
-        # action[0] = rho: fraction of currently feasible EXTRA-power budget to use
-        # action[1] = weight for normalized requested power
-        # action[2] = weight for normalized stress
-        # action[3] = weight for already allocated extra power
-        # action[4] = weight for a new greedy node (requested > 0 and no previous extra)
-        # action[5] = concentration/aggressiveness of the priority distribution
+        # action[0] = requested-power weight
+        # action[1] = stress weight
+        # action[2] = previous-extra-power weight
+        # action[3] = new-greedy-node weight
+        # action[4] = priority concentration (beta)
+        #
+        # The feasible extra-power budget is always fully allocated.
         #
         # PPO therefore learns a compact allocation STRATEGY instead of directly
         # controlling 1024 watt values. The environment converts these six values
@@ -196,48 +197,50 @@ class PowercapEnv(gym.Env):
         return target
 
     def _build_feasible_action(self, action):
-        """Convert the compact Version-B PPO action into feasible EAR deltas.
+        """Convert the compact Version-B5 PPO action into feasible EAR deltas.
 
-        The six PPO outputs are:
-            0: rho, fraction of feasible extra-power budget to use
-            1: requested-power weight
-            2: stress weight
-            3: previous-extra-power weight
-            4: new-greedy-node weight
-            5: concentration parameter for the node priority distribution
+        The five PPO outputs are:
+            0: requested-power weight
+            1: stress weight
+            2: previous-extra-power weight
+            3: new-greedy-node weight
+            4: concentration parameter
 
-        All PPO outputs live in [-1, 1]. Only rho is remapped to [0, 1].
-        The four feature weights remain signed. The last value is remapped to
-        beta in [BETA_MIN, BETA_MAX], where larger beta produces a more
-        concentrated allocation.
+        The feasible extra-power budget is always fully allocated.
+        PPO only learns how to distribute it.
         """
+
         s = self.current_status
         n = int(s.num_greedy)
         budget = int(POWER_CAP_CLUSTER)
         node_headroom = int(MAX_POWER_NODE - DEFAULT_POWER_NODE)
 
         action = np.asarray(action, dtype=np.float64).reshape(-1)
+
         if action.shape != (ACTION_DIM,):
             raise ValueError(
-                f"Version-B action must have shape ({ACTION_DIM},), "
+                f"Version-B5 action must have shape ({ACTION_DIM},), "
                 f"got {action.shape}"
             )
+
         if not np.all(np.isfinite(action)):
-            raise ValueError(f"NaN/Inf in Version-B action: {action}")
+            raise ValueError(
+                f"NaN/Inf in Version-B5 action: {action}"
+            )
 
         action = np.clip(action, -1.0, 1.0)
 
-        # Global decision: how much of the feasible EXTRA budget should be used?
-        rho = 0.5 * (action[0] + 1.0)
+        # Always allocate the full feasible extra-power budget.
+        rho = 1.0
 
-        # State-dependent scoring parameters selected by PPO.
-        w_requested = action[1]
-        w_stress = action[2]
-        w_previous_extra = action[3]
-        w_new_greedy = action[4]
+        # State-dependent priorities learned by PPO.
+        w_requested = action[0]
+        w_stress = action[1]
+        w_previous_extra = action[2]
+        w_new_greedy = action[3]
 
-        # Larger beta => stronger preference for the highest-scoring nodes.
-        beta01 = 0.5 * (action[5] + 1.0)
+        # Priority concentration.
+        beta01 = 0.5 * (action[4] + 1.0)
         beta = BETA_MIN + beta01 * (BETA_MAX - BETA_MIN)
 
         previous_extra = np.array(
@@ -310,7 +313,9 @@ class PowercapEnv(gym.Env):
             int(free_for_extra),
             int(max_extra.sum())
         )
-        power_to_allocate = int(np.rint(rho * available_extra))
+
+        # Always use all feasible extra power.
+        power_to_allocate = available_extra 
 
         target = self._allocate_capped_weighted(
             priorities,
@@ -468,7 +473,7 @@ if __name__ == '__main__':
 
     else:
         print("[Main] Crete new VecNormalize...")
-        env = VecNormalize(env, norm_obs=True, norm_reward=True, clip_reward=10.0)
+        env = VecNormalize(env, norm_obs=True, norm_reward=True, clip_reward=10.0,gamma=0.9999)
 
 
     os.makedirs(MODEL_DIR, exist_ok=True)
@@ -540,7 +545,8 @@ if __name__ == '__main__':
                     target_kl=0.05,
                     max_grad_norm=0.5,
                     policy_kwargs=policy_kwargs,
-                    seed=SEED
+                    seed=SEED,
+                    gamma=0.9999
                 )
 
                     
@@ -549,7 +555,7 @@ if __name__ == '__main__':
             checkpoint_callback = CheckpointCallback(
                 save_freq=SAVE_FREQ,
                 save_path=MODEL_DIR,
-                name_prefix="ppo_powercap_vB6",
+                name_prefix="ppo_powercap_vB5",
                 save_replay_buffer=True,
                 save_vecnormalize=True
             )

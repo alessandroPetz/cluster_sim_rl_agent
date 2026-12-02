@@ -416,7 +416,7 @@ class SimInterface:
 
         print("[SImInterface] >>> All the processes are running.")
 
-    def connect_at_simulation_socket(self, host='localhost', port=12345, timeout=4, delay=0.5):
+    def connect_at_simulation_socket(self, host='localhost', port=12345, timeout=2, delay=0.5):
         """
         Try to connect to the simulation socket repeatedly until the timeout expires.
         """
