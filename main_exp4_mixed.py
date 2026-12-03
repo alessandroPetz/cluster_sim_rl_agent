@@ -1,35 +1,41 @@
-#
-# Experiment 2: leave-one-case-out generalization.
-# We train the model on 5 of the 6 workload/powercap cases and test on the remaining one.
-#
-
 import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
-from sim_interface_exp2_new import SimInterface
+from cluster_sim_rl_agent.sim_interface_exp1 import SimInterface
 import os
 from stable_baselines3 import PPO
+from stable_baselines3.common.callbacks import CheckpointCallback
 from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize, VecCheckNan
 import torch
 
+
 # sim config
+
+#  CONFIGUARE LA SIMULAZIONE QUI E EAR.CONF (TIPO POWERCAP E POWER SETTIMNG)
+
+
 NUM_JOBS = 2000
 NUM_NODES = 1024
+WORKLOAD_VERSION = 120
+POWERCAP_PERCENTAGE = 0.9
+
 MAX_POWER_NODE = 850
+DEFAULT_POWER_NODE = MAX_POWER_NODE * POWERCAP_PERCENTAGE   # 850 * 0.8 = 680; 850 * 0.9 = 765
+
 MAX_POWER_CLUSTER = NUM_NODES * MAX_POWER_NODE
-MAX_STRESS = 100
 
-# Case left out from training and used only for test (1..6).
-# The other five cases are selected automatically by SimInterface.
-TEST_CASE = 1
+POWER_CAP_CLUSTER =  MAX_POWER_CLUSTER * POWERCAP_PERCENTAGE # 90%
+MAX_STRESS = 100 # ?
 
-# RL config - Version B5: same five-parameter action as experiment 1.
-# Use separate paths: PPO checkpoints saved with six or 1025 actions
-# are incompatible with this five-dimensional action space.
+# RL config - Version B: compact 6-dimensional action space
+# IMPORTANT: use separate paths because old 1025-action PPO checkpoints are incompatible.
+
 MODEL_DIR = "models"
-MODEL_PATH = os.path.join(MODEL_DIR, f"ppo_powercap_exp2_case{TEST_CASE}_vB5")
-VEC_PATH = os.path.join(MODEL_DIR, f"vecnormalize_exp2_case{TEST_CASE}_vB5.pkl")
+MODEL_PATH = os.path.join(MODEL_DIR, "ppo_powercap_vB5")
+VEC_PATH = os.path.join(MODEL_DIR, "vecnormalize_vB5.pkl")
 TENSORBOARD_LOG = "./logs/"
+TOTAL_TIMESTEPS = 1_000_000
+SAVE_FREQ = 10_000  # Save model every 10.000 timesteps
 
 ACTION_DIM = 5
 BETA_MIN = 0.25
@@ -38,45 +44,55 @@ BETA_MAX = 6.0
 
 class PowercapEnv(gym.Env):
     """
-    Custom Gym environment for cluster power allocation.
-    Observation: powercap_status_t packed into a 1D vector.
-    Action: the same compact 5-parameter allocation strategy used in experiment 1.
+    Custom Gym environment for powercap allocation in a cluster.
+    Observation: powercap_status_t packed into numpy array.
+    Action: compact 6-parameter strategy converted into greedy-node extra power.
     """
     metadata = {'render.modes': ['human']}
 
     def __init__(self, simulator):
-        super(PowercapEnv, self).__init__()
-        self.simulator = simulator
 
-        # Observation bounds must cover both 80% and 90% cases.
+        LIMIT_POWER = max(MAX_POWER_CLUSTER, POWER_CAP_CLUSTER)   # considered that powercap > total power ??
+
+        super(PowercapEnv, self).__init__()
+        self.simulator = simulator  # external process interface
+
+        # Define observation space:
+        # [total_nodes, idle_nodes, released, requested, total_idle_power,
+        #  current_power, total_powercap, num_greedy,
+        #  greedy_nodes_indices (max 1024),
+        #  greedy_bytes(requested, stress, extra_power) for each]
         obs_low = np.zeros(8 + NUM_NODES + NUM_NODES * 3, dtype=np.float32)
         obs_high = np.concatenate([
             np.array([
-                NUM_NODES,
-                NUM_NODES,
-                MAX_POWER_CLUSTER,
-                MAX_POWER_CLUSTER,
-                MAX_POWER_CLUSTER,
-                MAX_POWER_CLUSTER,
-                MAX_POWER_CLUSTER,
-                NUM_NODES
-            ], dtype=np.float32),
-            np.ones(NUM_NODES) * (NUM_NODES - 1),
+                    NUM_NODES,              # num of total_nodes
+                    NUM_NODES,              # num of idle_nodes
+                    LIMIT_POWER,             # accumulated released power in last T1 
+                    LIMIT_POWER,             # accumulated new_req 
+                    LIMIT_POWER,              # Total power allocated to idle nodes
+                    LIMIT_POWER,                 # Accumulated power       
+                    LIMIT_POWER,                 # Accumulated current powercap limits
+                    NUM_NODES               # num of greedy nodes
+                    ], dtype=np.float32),
+            np.ones(NUM_NODES) * (NUM_NODES-1),                                  # array([1023., 1023., 1023., ..., 1023.]) lungo 1024
             np.tile([MAX_POWER_NODE, MAX_STRESS, MAX_POWER_NODE], NUM_NODES)
+        
         ]).astype(np.float32)
-        self.observation_space = spaces.Box(
-            low=obs_low,
-            high=obs_high,
-            dtype=np.float32
-        )
+        self.observation_space = spaces.Box(low=obs_low, high=obs_high, dtype=np.float32)
 
-        # Same Version-B5 action as experiment 1:
+        # Version B5 action space:
+        #
         # action[0] = requested-power weight
         # action[1] = stress weight
         # action[2] = previous-extra-power weight
         # action[3] = new-greedy-node weight
-        # action[4] = concentration parameter (beta)
-        # The entire feasible extra-power budget is always allocated.
+        # action[4] = priority concentration (beta)
+        #
+        # The feasible extra-power budget is always fully allocated.
+        #
+        # PPO therefore learns a compact allocation STRATEGY instead of directly
+        # controlling 1024 watt values. The environment converts these six values
+        # into a feasible per-greedy-node allocation and then into EAR deltas.
         self.action_space = spaces.Box(
             low=-1.0,
             high=1.0,
@@ -86,12 +102,13 @@ class PowercapEnv(gym.Env):
 
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
-        # SimInterface selects one of the five training cases, or TEST_CASE in test mode.
         state = self.simulator.reset()
-        self.current_status = state
+        self.current_status = state  # <<--- serve per step()
         return self._pack_observation(state), {}
 
+
     def _pack_observation(self, status):
+        # Flatten powercap_status_t into a 1D numpy array
         header = np.array([
             status.total_nodes,
             status.idle_nodes,
@@ -102,18 +119,19 @@ class PowercapEnv(gym.Env):
             status.total_powercap,
             status.num_greedy
         ], dtype=np.float32)
-
+        # greedy_nodes and data
         gn = np.zeros(NUM_NODES, dtype=np.float32)
         gb = np.zeros((NUM_NODES, 3), dtype=np.float32)
         for i, nid in enumerate(status.greedy_nodes[:status.num_greedy]):
             gn[i] = nid
             d = status.greedy_data[i]
             gb[i] = [d.requested, d.stress, d.extra_power]
-
+        
         flat = np.concatenate([header, gn, gb.flatten()])
 
         if not np.all(np.isfinite(flat)):
             bad_indices = np.where(~np.isfinite(flat))[0]
+
             raise ValueError(
                 f"NaN/Inf in observation. "
                 f"Indices: {bad_indices[:20]}, "
@@ -122,6 +140,7 @@ class PowercapEnv(gym.Env):
 
         return flat
 
+    
     @staticmethod
     def _allocate_capped_weighted(weights, capacities, total_power):
         """Allocate integer watts proportionally, respecting per-node capacities.
@@ -193,11 +212,8 @@ class PowercapEnv(gym.Env):
 
         s = self.current_status
         n = int(s.num_greedy)
-        # The power cap (80% or 90%) changes with each simulated case.
-        # Keep the values of the currently selected episode.
-        budget = int(self.simulator.current_power_budget_w)
-        default_power_node = int(self.simulator.current_default_power_node)
-        node_headroom = int(MAX_POWER_NODE - default_power_node)
+        budget = int(POWER_CAP_CLUSTER)
+        node_headroom = int(MAX_POWER_NODE - DEFAULT_POWER_NODE)
 
         action = np.asarray(action, dtype=np.float64).reshape(-1)
 
@@ -410,60 +426,111 @@ class PowercapEnv(gym.Env):
         self.simulator.close()
 
 
+
+# Training script
 if __name__ == '__main__':
 
     os.makedirs(MODEL_DIR, exist_ok=True)
+    
+    sim = SimInterface(
+                num_jobs=NUM_JOBS,
+                num_nodes=NUM_NODES,
+                workload_version=WORKLOAD_VERSION,
+                max_watt_per_node=MAX_POWER_NODE,
+                cluster_max_power=MAX_POWER_CLUSTER,
+                min_node_power=DEFAULT_POWER_NODE,
+                power_budget_w=int(POWER_CAP_CLUSTER)
+                )
+    #env = PowercapEnv(sim)
+    env = DummyVecEnv([lambda: PowercapEnv(sim)])
 
-    # Keep the original experiment-2 train/test cycle.
-    TRAIN_STEPS = 16_000
-    TEST_STEPS = 4_000
+    env = VecCheckNan(
+        env,
+        raise_exception=True,
+        warn_once=False,
+        check_inf=True
+    )
+        
+    # Upload VecNormalize if exsist
+    if os.path.exists(VEC_PATH):
+        print("[Main] Carico VecNormalize esistente...")
+        env = VecNormalize.load(VEC_PATH, env)
+
+        def check_finite(name, value):
+            value = np.asarray(value)
+
+            if not np.all(np.isfinite(value)):
+                raise RuntimeError(
+                    f"VecNormalize corrupted: {name} contains NaN/Inf"
+                )
+
+        check_finite("obs_rms.mean", env.obs_rms.mean)
+        check_finite("obs_rms.var", env.obs_rms.var)
+        check_finite("ret_rms.mean", env.ret_rms.mean)
+        check_finite("ret_rms.var", env.ret_rms.var)
+
+        print("[DEBUG] VecNormalize statistics are finite")
+
+    else:
+        print("[Main] Crete new VecNormalize...")
+        env = VecNormalize(env, norm_obs=True, norm_reward=True, clip_reward=10.0,gamma=0.9999)
+
+
+    os.makedirs(MODEL_DIR, exist_ok=True)
 
     while True:
         try:
-            # =========================
-            # TRAIN on 5 of the 6 cases
-            # =========================
-            sim = SimInterface(
-                num_jobs=NUM_JOBS,
-                num_nodes=NUM_NODES,
-                max_watt_per_node=MAX_POWER_NODE,
-                cluster_max_power=MAX_POWER_CLUSTER,
-                test_case=TEST_CASE
-            )
 
-            env = DummyVecEnv([lambda: PowercapEnv(sim)])
-            env = VecCheckNan(
-                env,
-                raise_exception=True,
-                warn_once=False,
-                check_inf=True
-            )
-
-            if os.path.exists(VEC_PATH):
-                env = VecNormalize.load(VEC_PATH, env)
-            else:
-                env = VecNormalize(
-                    env,
-                    norm_obs=True,
-                    norm_reward=True,
-                    clip_reward=10.0
-                )
-
+            # If exsist a model, we continue from this one
             if os.path.exists(MODEL_PATH + ".zip"):
-                model = PPO.load(
-                    MODEL_PATH,
-                    env=env,
-                    device="cpu",
-                    tensorboard_log=TENSORBOARD_LOG
-                )
+                print("[Main] Upload  Model from Model Path")
+                model = PPO.load(MODEL_PATH, env=env, device="cpu", tensorboard_log=TENSORBOARD_LOG)
+
+                # controllo che non sia corrotto da nan/inf
+                for name, param in model.policy.named_parameters():
+                    if not torch.isfinite(param).all():
+                        raise RuntimeError(
+                            f"MODEL ALREADY CORRUPTED: NaN/Inf in {name}"
+                        )
+
+                print("[DEBUG] Model parameters are finite")
+
             else:
                 print("[Main] New Model creation")
                 policy_kwargs = dict(
                     net_arch=dict(pi=[256, 256], vf=[256, 256]),
                     activation_fn=torch.nn.Tanh
                 )
+                # OK per 6080 e 6090
+                SEED = 0
+                # model = PPO(
+                #     "MlpPolicy",
+                #     env,
+                #     verbose=1,
+                #     device="cpu",
+                #     tensorboard_log=TENSORBOARD_LOG,
+                #     n_steps=8000,
+                #     batch_size=32,
+                #     policy_kwargs=policy_kwargs,
+                #     seed=SEED
+                # )
+                # model = PPO(
+                #     "MlpPolicy",
+                #     env,
+                #     verbose=1,
+                #     device="cpu",
+                #     tensorboard_log=TENSORBOARD_LOG,
+                #     n_steps=8000,
+                #     batch_size=256,
+                #     learning_rate=3e-5,
+                #     n_epochs=5,
+                #     clip_range=0.2,
+                #     target_kl=0.02,
+                #     max_grad_norm=0.5,
+                #     policy_kwargs=policy_kwargs,
+                #     seed=SEED
+                # )
 
-                # Same PPO configuration currently used in experiment 1.
                 model = PPO(
                     "MlpPolicy",
                     env,
@@ -478,64 +545,42 @@ if __name__ == '__main__':
                     target_kl=0.05,
                     max_grad_norm=0.5,
                     policy_kwargs=policy_kwargs,
-                    seed=0
+                    seed=SEED,
+                    gamma=0.9999
                 )
 
-            print("\n[Main] >>> TRAIN PHASE - start rollout <<<")
-            sim.set_mode("train")
+                    
+
+            # Callback to save the checkpoint
+            checkpoint_callback = CheckpointCallback(
+                save_freq=SAVE_FREQ,
+                save_path=MODEL_DIR,
+                name_prefix="ppo_powercap_vB5",
+                save_replay_buffer=True,
+                save_vecnormalize=True
+            )
+
+            # Training
             model.learn(
-                total_timesteps=TRAIN_STEPS,
+                total_timesteps=TOTAL_TIMESTEPS,
+                callback=checkpoint_callback,
                 reset_num_timesteps=False
             )
+
+            # Save final model trained
             model.save(MODEL_PATH)
             env.save(VEC_PATH)
 
-            # ========================
-            # TEST on the excluded case
-            # ========================
-            print("\n[Main] >>> TEST PHASE - start rollout <<<")
-
-            sim_test = SimInterface(
-                num_jobs=NUM_JOBS,
-                num_nodes=NUM_NODES,
-                max_watt_per_node=MAX_POWER_NODE,
-                cluster_max_power=MAX_POWER_CLUSTER,
-                test_case=TEST_CASE
-            )
-
-            test_env = DummyVecEnv([lambda: PowercapEnv(sim_test)])
-            test_env = VecCheckNan(
-                test_env,
-                raise_exception=True,
-                warn_once=False,
-                check_inf=True
-            )
-
-            if os.path.exists(VEC_PATH):
-                test_env = VecNormalize.load(VEC_PATH, test_env)
-                test_env.training = False
-                test_env.norm_reward = False
-
-            model = PPO.load(MODEL_PATH, env=test_env, device="cpu")
-
-            sim_test.set_mode("test")
-            obs = test_env.reset()
-            for step in range(TEST_STEPS):
-                # Keep the experiment-2 test protocol unchanged.
-                action, _ = model.predict(obs, deterministic=False)
-                obs, reward, done, _ = test_env.step(action)
-
-            print("[Main] >>> TEST PHASE - exit <<<")
-
         except KeyboardInterrupt:
             print("\n[Main] Ctrl+C Interruption, save model and exit")
-            try:
-                model.save(MODEL_PATH)
-                env.save(VEC_PATH)
-            except Exception:
-                pass
+            model.save(MODEL_PATH)
+            env.save(VEC_PATH)
             break
-
         except Exception as e:
             print("[Main] Unexpected Error:", e)
-            raise
+            raise # temèporaneo
+            # model.save(MODEL_PATH)
+            # env.save(VEC_PATH)
+        finally:
+            pass
+            # print("[Main] Reload and start the simulation again")
